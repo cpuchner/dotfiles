@@ -204,7 +204,10 @@ nvim_lsp.postgres_lsp.setup {
   end,
   single_file_support = true,
 }
-
+nvim_lsp.typos_lsp.setup {
+  cmd = { "typos-lsp" },
+  filetypes = { "markdown" },
+}
 
 -- -- you can set a custom on_attach function that will be used for all the language servers
 -- -- See <https://github.com/neovim/nvim-lspconfig#keybindings-and-completion>
@@ -381,3 +384,118 @@ table.insert(lvim.builtin.cmp.sources, 1, { name = "uuid" })
 local cmp = require "cmp"
 local uuid = require "uuid"
 cmp.register_source("uuid", uuid)
+
+-- EXPERIMENT
+
+local pat = [[defaultMessage%s*[:=]%s*{?%s*(['"`])(.-)%1%s*}?]]
+
+-- Jump to the en.json entry whose "translation" EXACTLY equals the defaultMessage under cursor.
+local function jump_to_exact_translation_in_en_json()
+  local I18N_PATH = "packages/apps/juniper/src/lang/en.json"
+  local abspath = vim.fn.fnamemodify(I18N_PATH, ":p")
+
+  -- 1) Grab defaultMessage near the cursor
+  local function get_message_near_cursor()
+    local row = vim.api.nvim_win_get_cursor(0)[1]
+    local line_count = vim.api.nvim_buf_line_count(0)
+    local start_line = math.max(1, row - 3)
+    local end_line = math.min(line_count, row + 3)
+    for l = start_line, end_line do
+      local line = vim.api.nvim_buf_get_lines(0, l - 1, l, false)[1] or ""
+      local _, msg = line:match(pat)
+
+      if msg and #msg > 0 then return msg end
+    end
+  end
+
+  local msg = get_message_near_cursor()
+
+  if not msg then
+    vim.notify("No `defaultMessage: '...'` found near the cursor.", vim.log.levels.WARN)
+    return
+  end
+
+  -- 2) Open en.json
+  if vim.fn.filereadable(abspath) == 0 then
+    vim.notify("File not found: " .. abspath, vim.log.levels.ERROR)
+    return
+  end
+  vim.cmd("edit " .. vim.fn.fnameescape(abspath))
+
+  local lines = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+
+  -- 3) JSON-escape the message so it matches the file's string bytes exactly
+  local function json_escape(s)
+    -- basic escapes
+    s = s
+      :gsub("\\", "\\\\")
+      :gsub('"', '\\"')
+      :gsub("\b", "\\b")
+      :gsub("\f", "\\f")
+      :gsub("\n", "\\n")
+      :gsub("\r", "\\r")
+      :gsub("\t", "\\t")
+    -- control chars -> \u00XX
+    s = s:gsub("[%z\1-\31]", function(c) return string.format("\\u%04x", c:byte()) end)
+    return s
+  end
+
+  local function unicode_escapes_for_smart_quotes(s)
+    return s
+      :gsub("’", "\\u2019")
+      :gsub("‘", "\\u2018")
+      :gsub("“", "\\u201C")
+      :gsub("”", "\\u201D")
+      :gsub("–", "\\u2013")
+      :gsub("—", "\\u2014")
+      :gsub("…", "\\u2026")
+  end
+
+  local target = json_escape(msg)
+  local target_alt = unicode_escapes_for_smart_quotes(target)
+
+  -- 4) Find lines where "translation": "<EXACT>" (no substring matches)
+  -- Pattern captures the JSON string content, handling escaped quotes via \\.
+  local TRANSLATION_LINE = [[\m"translation"\s*:\s*"\(\%([^"]\|\\.\)*\)"]]
+
+  local matches = {}
+  for i, ln in ipairs(lines) do
+    local ml = vim.fn.matchlist(ln, TRANSLATION_LINE)
+    if #ml > 0 then
+      local value = ml[2] -- captured inner string (still escaped)
+      if value == target or value == target_alt then
+        table.insert(matches, i)
+      end
+    end
+  end
+
+  if #matches == 0 then
+    vim.notify('No EXACT match for translation "' .. msg .. '" in ' .. I18N_PATH, vim.log.levels.WARN)
+    return
+  end
+
+  if #matches == 1 then
+    local lnum = matches[1]
+    -- Put cursor at the start of the "translation" value for clarity
+    vim.api.nvim_win_set_cursor(0, { lnum, 0 })
+    -- narrow search to this line and jump to the opening quote of the value
+    vim.fn.search("\\%" .. lnum .. "l\\m\"translation\"\\s*:\\s*\"\\zs")
+    vim.cmd("normal! zz")
+    return
+  end
+
+  -- multiple exact matches: let you choose
+  local qf = {}
+  for _, lnum in ipairs(matches) do
+    table.insert(qf, { filename = abspath, lnum = lnum, col = 1, text = lines[lnum] })
+  end
+  vim.fn.setqflist(qf, "r")
+  vim.cmd("copen")
+  vim.notify(("Found %d exact matches; opened quickfix."):format(#matches), vim.log.levels.INFO)
+end
+
+-- Keybinding: override Vim's default "gt" (next tab) with this jump
+vim.keymap.set("n", "gt", jump_to_exact_translation_in_en_json, {
+  desc = "Jump to en.json entry with EXACT translation for defaultMessage under cursor",
+  silent = true,
+})
