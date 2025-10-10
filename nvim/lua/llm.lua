@@ -186,7 +186,7 @@ function M.invoke_llm_and_stream_into_editor(opts, make_curl_args_fn, handle_dat
 			parse_and_call(out)
 		end,
 		on_stderr = function(_, _) end,
-		on_exit = function(j)
+		on_exit = function(_j)
 			active_job = nil
 			-- parse_and_call(table.concat(j:result()))
 		end,
