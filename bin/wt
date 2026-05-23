@@ -1,0 +1,561 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+from urllib.parse import urlparse
+
+
+HOME = Path.home()
+DEV_DIR = Path(os.environ.get("WT_DEV_DIR", HOME / "dev")).expanduser()
+WORKTREES_DIR = Path(os.environ.get("WT_WORKTREES_DIR", DEV_DIR / "worktrees")).expanduser()
+STATE_FILE = Path(os.environ.get("WT_STATE_FILE", HOME / ".local/share/wt/state.json")).expanduser()
+
+
+def run(cmd, cwd=None, timeout=8):
+    try:
+        p = subprocess.run(
+            cmd,
+            cwd=str(cwd) if cwd else None,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if p.returncode != 0:
+        return None
+    return p.stdout.strip()
+
+
+def load_state():
+    if not STATE_FILE.exists():
+        return {"worktrees": {}}
+    try:
+        with STATE_FILE.open() as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return {"worktrees": {}}
+        data.setdefault("worktrees", {})
+        return data
+    except json.JSONDecodeError:
+        return {"worktrees": {}}
+
+
+def save_state(state):
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_FILE.with_suffix(".tmp")
+    with tmp.open("w") as f:
+        json.dump(state, f, indent=2, sort_keys=True)
+        f.write("\n")
+    tmp.replace(STATE_FILE)
+
+
+def is_git_dir(path):
+    return (path / ".git").exists()
+
+
+def discover_paths():
+    paths = []
+    if DEV_DIR.exists():
+        for child in sorted(DEV_DIR.iterdir()):
+            if child.name == "worktrees" or not child.is_dir():
+                continue
+            if is_git_dir(child):
+                paths.append(child)
+    if WORKTREES_DIR.exists():
+        for child in sorted(WORKTREES_DIR.iterdir()):
+            if child.is_dir() and is_git_dir(child):
+                paths.append(child)
+    return paths
+
+
+def origin_repo(path):
+    url = run(["git", "config", "--get", "remote.origin.url"], cwd=path)
+    if not url:
+        return None, None, None
+
+    owner = None
+    repo = None
+    if url.startswith("git@"):
+        m = re.search(r":([^/]+)/(.+?)(?:\.git)?$", url)
+        if m:
+            owner, repo = m.group(1), m.group(2)
+    else:
+        parsed = urlparse(url)
+        parts = [p for p in parsed.path.split("/") if p]
+        if len(parts) >= 2:
+            owner, repo = parts[-2], re.sub(r"\.git$", "", parts[-1])
+    return owner, repo, url
+
+
+def git_info(path):
+    branch = run(["git", "symbolic-ref", "--quiet", "--short", "HEAD"], cwd=path)
+    detached = False
+    if not branch:
+        branch = run(["git", "rev-parse", "--short", "HEAD"], cwd=path) or "?"
+        detached = True
+    top = run(["git", "rev-parse", "--show-toplevel"], cwd=path) or str(path)
+    dirty = bool(run(["git", "status", "--porcelain"], cwd=path, timeout=10))
+    owner, repo, origin = origin_repo(path)
+    return {
+        "path": str(Path(top).resolve()),
+        "name": path.name,
+        "repo": repo or path.name,
+        "owner": owner,
+        "branch": branch,
+        "detached": detached,
+        "dirty": dirty,
+        "origin": origin,
+        "is_worktree": str(path.resolve()).startswith(str(WORKTREES_DIR.resolve())),
+    }
+
+
+def gh_pr(path):
+    out = run(
+        [
+            "gh",
+            "pr",
+            "view",
+            "--json",
+            "number,title,state,url,headRefName,isDraft,mergeStateStatus",
+        ],
+        cwd=path,
+        timeout=10,
+    )
+    if not out:
+        return None
+    try:
+        return json.loads(out)
+    except json.JSONDecodeError:
+        return None
+
+
+def slug(value):
+    value = re.sub(r"[^A-Za-z0-9._-]+", "-", value.strip())
+    value = re.sub(r"-+", "-", value).strip("-")
+    return value or "branch"
+
+
+def parse_pr_ref(value):
+    if value.startswith("http://") or value.startswith("https://"):
+        parsed = urlparse(value)
+        parts = [p for p in parsed.path.split("/") if p]
+        if len(parts) >= 4 and parts[2] == "pull":
+            return parts[0], parts[1], parts[3]
+    if value.startswith("#") and value[1:].isdigit():
+        return None, None, value[1:]
+    if value.isdigit():
+        return None, None, value
+    return None, None, value
+
+
+def repo_from_cwd():
+    top = run(["git", "rev-parse", "--show-toplevel"], cwd=Path.cwd())
+    if not top:
+        return None, None
+    owner, repo, _origin = origin_repo(Path(top))
+    return owner, repo
+
+
+def base_checkout(owner, repo):
+    for path in discover_paths():
+        if str(path.resolve()).startswith(str(WORKTREES_DIR.resolve())):
+            continue
+        p_owner, p_repo, _origin = origin_repo(path)
+        if p_owner == owner and p_repo == repo:
+            return path
+    return None
+
+
+def gh_pr_view(ref, owner=None, repo=None):
+    args = [
+        "gh",
+        "pr",
+        "view",
+        ref,
+        "--json",
+        "number,title,state,url,headRefName,headRepository,headRepositoryOwner,baseRefName,isDraft,mergeStateStatus",
+    ]
+    if owner and repo:
+        args.extend(["--repo", f"{owner}/{repo}"])
+    out = run(args, timeout=12)
+    if not out:
+        return None
+    try:
+        return json.loads(out)
+    except json.JSONDecodeError:
+        return None
+
+
+def collect(refresh=False):
+    state = load_state()
+    rows = []
+    now = time.time()
+    for path in discover_paths():
+        info = git_info(path)
+        key = info["path"]
+        saved = state["worktrees"].get(key, {})
+        pr = saved.get("pr")
+        pr_checked_at = saved.get("pr_checked_at", 0)
+        should_check_pr = (
+            refresh
+            or info["is_worktree"]
+            or saved.get("status") in ("active", "done")
+            or info["branch"] not in ("main", "master", "trunk")
+        )
+        if should_check_pr and (refresh or not pr or now - pr_checked_at > 300):
+            pr = gh_pr(Path(key))
+            saved["pr"] = pr
+            saved["pr_checked_at"] = now
+            state["worktrees"][key] = saved
+        info.update(
+            {
+                "label": saved.get("label", ""),
+                "status": saved.get("status", "open"),
+                "kitty_window_id": saved.get("kitty_window_id", ""),
+                "kitty_tab_id": saved.get("kitty_tab_id", ""),
+                "kitty_listen_on": saved.get("kitty_listen_on", ""),
+                "updated_at": saved.get("updated_at", ""),
+                "pr": pr,
+            }
+        )
+        rows.append(info)
+    save_state(state)
+    return rows
+
+
+def relevant(row):
+    return (
+        row.get("is_worktree")
+        or row.get("status") != "open"
+        or row.get("dirty")
+        or row.get("branch") not in ("main", "master", "trunk")
+        or bool(row.get("pr"))
+    )
+
+
+def current_path(args):
+    if args.path:
+        return str(Path(args.path).expanduser().resolve())
+    top = run(["git", "rev-parse", "--show-toplevel"], cwd=Path.cwd())
+    if not top:
+        print("wt: not inside a git worktree; pass --path", file=sys.stderr)
+        sys.exit(2)
+    return str(Path(top).resolve())
+
+
+def find_match(query, rows):
+    q = str(query).strip()
+    if not q:
+        return None
+    qnum = q[1:] if q.startswith("#") else q
+    matches = []
+    for row in rows:
+        pr = row.get("pr") or {}
+        candidates = [
+            row.get("path", ""),
+            row.get("repo", ""),
+            row.get("name", ""),
+            row.get("branch", ""),
+            f"{row.get('repo', '')}:{row.get('branch', '')}",
+        ]
+        if pr:
+            candidates.extend([str(pr.get("number", "")), f"#{pr.get('number', '')}", pr.get("url", "")])
+        if any(q.lower() in str(c).lower() for c in candidates) or (
+            qnum.isdigit() and pr and str(pr.get("number")) == qnum
+        ):
+            matches.append(row)
+    if len(matches) == 1:
+        return matches[0]
+    if matches:
+        return sorted(matches, key=lambda r: (not r.get("is_worktree"), r.get("repo", ""), r.get("branch", "")))[0]
+    return None
+
+
+def format_row(row):
+    pr = row.get("pr") or {}
+    pr_text = f"#{pr.get('number')} {pr.get('state', '')}".strip() if pr else "-"
+    dirty = "*" if row.get("dirty") else " "
+    status = row.get("status") or "open"
+    label = row.get("label") or ""
+    branch = row.get("branch") or "?"
+    repo = row.get("repo") or row.get("name") or "?"
+    title = pr.get("title") or label
+    title = re.sub(r"\s+", " ", title).strip()
+    if len(title) > 54:
+        title = title[:51] + "..."
+    return f"{dirty} {status:8} {repo:22} {branch:32} {pr_text:14} {title:54} {row['path']}"
+
+
+def cmd_list(args):
+    rows = collect(refresh=args.refresh)
+    if not args.all:
+        rows = [row for row in rows if relevant(row)]
+    if args.json:
+        print(json.dumps(rows))
+        return
+    print("D STATUS   REPO                   BRANCH                           PR             TITLE                                                  PATH")
+    for row in rows:
+        if args.status and row.get("status") != args.status:
+            continue
+        print(format_row(row))
+
+
+def set_title(row):
+    listen_on = os.environ.get("KITTY_LISTEN_ON")
+    if not listen_on:
+        return
+    pr = row.get("pr") or {}
+    head = row.get("repo") or row.get("name") or "repo"
+    if pr.get("number"):
+        title = f"{head}#{pr['number']}"
+    else:
+        title = f"{head}:{row.get('branch', '?')}"
+    if row.get("label"):
+        title = f"{title} {row['label']}"
+    subprocess.run(["kitty", "@", "--to", listen_on, "set-tab-title", title], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["kitty", "@", "--to", listen_on, "set-window-title", title], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def update_current(args, status):
+    path = current_path(args)
+    state = load_state()
+    saved = state["worktrees"].setdefault(path, {})
+    saved["status"] = status
+    saved["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    if args.label is not None:
+        saved["label"] = args.label
+    if os.environ.get("KITTY_WINDOW_ID"):
+        saved["kitty_window_id"] = os.environ.get("KITTY_WINDOW_ID")
+    if os.environ.get("KITTY_PID"):
+        saved["kitty_pid"] = os.environ.get("KITTY_PID")
+    if os.environ.get("KITTY_LISTEN_ON"):
+        saved["kitty_listen_on"] = os.environ.get("KITTY_LISTEN_ON")
+    save_state(state)
+    rows = collect(refresh=False)
+    row = next((r for r in rows if r["path"] == path), {"path": path, "label": saved.get("label", ""), "status": status})
+    set_title(row)
+    print(format_row(row))
+
+
+def cmd_agent(args):
+    label = args.label
+    if not label and sys.stdin.isatty():
+        label = input("Agent label: ").strip()
+    if not label:
+        print("wt: agent label required", file=sys.stderr)
+        sys.exit(2)
+    args.label = label
+    update_current(args, "active")
+
+
+def cmd_done(args):
+    if args.label is None:
+        args.label = None
+    update_current(args, "done")
+
+
+def cmd_clear(args):
+    path = current_path(args)
+    state = load_state()
+    saved = state["worktrees"].setdefault(path, {})
+    saved["status"] = "open"
+    saved["label"] = ""
+    saved["kitty_window_id"] = ""
+    saved["kitty_tab_id"] = ""
+    saved["kitty_listen_on"] = ""
+    saved["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    save_state(state)
+    rows = collect(refresh=False)
+    row = next((r for r in rows if r["path"] == path), {"path": path, "label": "", "status": "open"})
+    set_title(row)
+    print(format_row(row))
+
+
+def cmd_status(args):
+    path = current_path(args)
+    rows = collect(refresh=args.refresh)
+    row = next((r for r in rows if r["path"] == path), None)
+    if not row:
+        print("wt: current worktree not tracked", file=sys.stderr)
+        sys.exit(1)
+    if args.json:
+        print(json.dumps(row))
+    else:
+        print(format_row(row))
+
+
+def cmd_path(args):
+    row = find_match(args.query, collect(refresh=args.refresh))
+    if not row:
+        print(f"wt: no worktree matches {args.query!r}", file=sys.stderr)
+        sys.exit(1)
+    print(row["path"])
+
+
+def cmd_checkout(args):
+    owner, repo, ref = parse_pr_ref(args.ref)
+    if not owner or not repo:
+        cwd_owner, cwd_repo = repo_from_cwd()
+        owner = owner or args.repo_owner or cwd_owner
+        repo = repo or args.repo_name or cwd_repo
+    if not owner or not repo:
+        print("wt: pass a GitHub PR URL or run from the target repo for numeric PRs", file=sys.stderr)
+        sys.exit(2)
+
+    pr = gh_pr_view(ref, owner, repo)
+    if not pr:
+        print(f"wt: could not read PR {ref} for {owner}/{repo}", file=sys.stderr)
+        sys.exit(1)
+
+    existing = find_match(str(pr.get("number")), collect(refresh=False))
+    if existing and existing.get("repo") == repo:
+        path = existing["path"]
+    else:
+        base = base_checkout(owner, repo)
+        if not base:
+            print(f"wt: no base checkout found for {owner}/{repo} under {DEV_DIR}", file=sys.stderr)
+            sys.exit(1)
+        branch_slug = slug(pr.get("headRefName") or f"pr-{pr['number']}")
+        dest = WORKTREES_DIR / f"{repo}-{branch_slug}"
+        local_branch = f"pr/{pr['number']}-{branch_slug}"
+        if not dest.exists():
+            WORKTREES_DIR.mkdir(parents=True, exist_ok=True)
+            fetch = subprocess.run(
+                ["git", "-C", str(base), "fetch", "origin", f"+pull/{pr['number']}/head:refs/heads/{local_branch}"]
+            )
+            if fetch.returncode != 0:
+                sys.exit(fetch.returncode)
+            add = subprocess.run(["git", "-C", str(base), "worktree", "add", str(dest), local_branch])
+            if add.returncode != 0:
+                sys.exit(add.returncode)
+        path = str(dest.resolve())
+
+        state = load_state()
+        saved = state["worktrees"].setdefault(path, {})
+        saved["pr"] = pr
+        saved["pr_checked_at"] = time.time()
+        saved["status"] = saved.get("status", "open")
+        saved["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        save_state(state)
+
+    if args.open:
+        editor = args.editor or os.environ.get("VISUAL") or os.environ.get("EDITOR") or "lvim"
+        os.execvp(editor, [editor, path])
+    print(path)
+
+
+def cmd_focus(args):
+    row = find_match(args.query, collect(refresh=args.refresh))
+    if not row:
+        print(f"wt: no worktree matches {args.query!r}", file=sys.stderr)
+        sys.exit(1)
+    window_id = row.get("kitty_window_id")
+    listen_on = row.get("kitty_listen_on") or os.environ.get("KITTY_LISTEN_ON")
+    if not window_id or not listen_on:
+        print("wt: no kitty window recorded for that worktree", file=sys.stderr)
+        sys.exit(1)
+    p = subprocess.run(["kitty", "@", "--to", listen_on, "focus-window", "--match", f"id:{window_id}"])
+    if p.returncode != 0:
+        sys.exit(p.returncode)
+    if sys.platform == "darwin":
+        subprocess.run(["open", "-a", "kitty"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def cmd_open(args):
+    row = find_match(args.query, collect(refresh=args.refresh))
+    if not row:
+        print(f"wt: no worktree matches {args.query!r}", file=sys.stderr)
+        sys.exit(1)
+    editor = args.editor or os.environ.get("VISUAL") or os.environ.get("EDITOR") or "lvim"
+    os.execvp(editor, [editor, row["path"]])
+
+
+def cmd_shell(_args):
+    exe = Path(__file__).expanduser()
+    print(
+        f"""wt() {{ {exe} "$@"; }}
+cwt() {{
+  local dir
+  dir="$({exe} path "$@")" || return
+  cd "$dir" || return
+}}
+wtl() {{ {exe} list "$@"; }}
+wta() {{ {exe} agent "$@"; }}
+wtd() {{ {exe} done "$@"; }}
+wtc() {{ {exe} clear "$@"; }}
+wtpr() {{ {exe} checkout "$@"; }}
+"""
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Track git worktrees, PRs, agents, and terminal titles.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("list")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--refresh", action="store_true")
+    p.add_argument("--all", action="store_true")
+    p.add_argument("--status")
+    p.set_defaults(func=cmd_list)
+
+    p = sub.add_parser("agent")
+    p.add_argument("label", nargs="?")
+    p.add_argument("--path")
+    p.set_defaults(func=cmd_agent)
+
+    p = sub.add_parser("done")
+    p.add_argument("--path")
+    p.add_argument("--label", nargs="?")
+    p.set_defaults(func=cmd_done)
+
+    p = sub.add_parser("clear")
+    p.add_argument("--path")
+    p.set_defaults(func=cmd_clear)
+
+    p = sub.add_parser("status")
+    p.add_argument("--path")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--refresh", action="store_true")
+    p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("path")
+    p.add_argument("query")
+    p.add_argument("--refresh", action="store_true")
+    p.set_defaults(func=cmd_path)
+
+    p = sub.add_parser("checkout")
+    p.add_argument("ref", help="GitHub PR URL, PR number, or branch understood by gh pr view")
+    p.add_argument("--repo-owner")
+    p.add_argument("--repo-name")
+    p.add_argument("--open", action="store_true")
+    p.add_argument("--editor")
+    p.set_defaults(func=cmd_checkout)
+
+    p = sub.add_parser("focus")
+    p.add_argument("query")
+    p.add_argument("--refresh", action="store_true")
+    p.set_defaults(func=cmd_focus)
+
+    p = sub.add_parser("open")
+    p.add_argument("query")
+    p.add_argument("--editor")
+    p.add_argument("--refresh", action="store_true")
+    p.set_defaults(func=cmd_open)
+
+    p = sub.add_parser("shell")
+    p.set_defaults(func=cmd_shell)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

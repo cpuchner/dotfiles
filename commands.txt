@@ -1,1 +1,5 @@
 alias d='cd ~/dev && cd $(fd --type d --max-depth 1 | fzf)'
+
+# Worktree / PR / agent tracker.
+# Run this from your shell startup file to add wt, cwt, wtl, wta, wtd, wtc, and wtpr.
+eval "$(~/dev/dotfiles/bin/wt shell)"

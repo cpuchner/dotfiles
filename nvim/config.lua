@@ -90,6 +90,7 @@ lvim.builtin.which_key.mappings.l.h = { "<cmd>ToggleInlayHint<CR>", "Inlay Hints
 
 lvim.builtin.which_key.mappings["m"] = { "<cmd>Telescope marks<CR>", "Marks" }
 lvim.builtin.which_key.mappings["j"] = { "<cmd>Telescope projects<CR>", "Projects" }
+lvim.builtin.which_key.mappings["w"] = { "<cmd>Telescope worktrees<CR>", "Worktrees" }
 lvim.builtin.which_key.mappings.s.g = { "<cmd>Telescope hrllo<CR>", "Hrllo (github search)" }
 
 -- lvim.builtin.which_key.mappings["t"] = {
@@ -338,7 +339,7 @@ lvim.plugins = {
       local function openai_replace()
         llm.invoke_llm_and_stream_into_editor({
           url = 'https://api.openai.com/v1/chat/completions',
-          model = 'gpt-5-2025-08-07',
+          model = 'gpt-5-mini',
           api_key_name = 'OPENAI_API_KEY',
           system_prompt = system_prompt,
           replace = true,
@@ -348,7 +349,7 @@ lvim.plugins = {
       local function openai_help()
         llm.invoke_llm_and_stream_into_editor({
           url = 'https://api.openai.com/v1/chat/completions',
-          model = 'gpt-5-2025-08-07',
+          model = 'gpt-5-mini',
           api_key_name = 'OPENAI_API_KEY',
           system_prompt = helpful_prompt,
           replace = false,
@@ -373,6 +374,7 @@ lvim.plugins = {
 }
 
 require("telescope").load_extension "hrllo"
+require("telescope").load_extension "worktrees"
 
 for k, v in pairs(existing_o_mappings) do
   lvim.builtin.which_key.vmappings["o"][k] = v
